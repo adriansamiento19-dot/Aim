@@ -1,0 +1,514 @@
+--[[
+	AimAssist.lua  (LocalScript)
+	Put in: StarterPlayer > StarterPlayerScripts
+
+	For learning / your OWN game in Roblox Studio.
+	Features:
+	  - Camera aim assist that smoothly looks at a target part (Head by default)
+	  - FOV circle that follows the cursor (only targets inside the circle)
+	  - Team check + wall check (raycast)
+	  - Draggable, scrollable menu with toggles, sliders and a cycle button
+	  - Hold Right Mouse to aim, RightShift to hide/show the menu
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+
+local LocalPlayer = Players.LocalPlayer
+local Camera = workspace.CurrentCamera
+
+----------------------------------------------------------------------
+-- CONFIG (the menu edits these live)
+----------------------------------------------------------------------
+local Config = {
+	Enabled = true,
+	ShowFOV = true,
+	TeamCheck = true,
+	WallCheck = true,
+	FOVRadius = 150,      -- pixels
+	Smoothness = 0.25,    -- 0.05 = soft/slow, 1 = instant snap
+	MaxDistance = 500,    -- studs
+	TargetPart = "Head",  -- Head / UpperTorso / HumanoidRootPart
+	AimKey = Enum.UserInputType.MouseButton2,
+	MenuKey = Enum.KeyCode.RightShift,
+}
+
+local THEME = {
+	Bg = Color3.fromRGB(24, 24, 32),
+	Panel = Color3.fromRGB(34, 34, 46),
+	Accent = Color3.fromRGB(120, 90, 255),
+	Off = Color3.fromRGB(70, 70, 90),
+	Text = Color3.fromRGB(235, 235, 245),
+	Muted = Color3.fromRGB(150, 150, 170),
+}
+
+----------------------------------------------------------------------
+-- UI HELPERS
+----------------------------------------------------------------------
+local function make(class, props, parent)
+	local inst = Instance.new(class)
+	for key, value in pairs(props) do
+		inst[key] = value
+	end
+	inst.Parent = parent
+	return inst
+end
+
+local function round(parent, radius)
+	return make("UICorner", { CornerRadius = UDim.new(0, radius) }, parent)
+end
+
+local gui = make("ScreenGui", {
+	Name = "AimAssistUI",
+	ResetOnSpawn = false,
+	IgnoreGuiInset = true,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+}, LocalPlayer:WaitForChild("PlayerGui"))
+
+----------------------------------------------------------------------
+-- FOV CIRCLE
+----------------------------------------------------------------------
+local fovCircle = make("Frame", {
+	Name = "FOVCircle",
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	BackgroundTransparency = 1,
+	Size = UDim2.fromOffset(Config.FOVRadius * 2, Config.FOVRadius * 2),
+}, gui)
+make("UICorner", { CornerRadius = UDim.new(1, 0) }, fovCircle)
+make("UIStroke", { Color = THEME.Accent, Thickness = 1.5 }, fovCircle)
+
+----------------------------------------------------------------------
+-- MENU WINDOW
+----------------------------------------------------------------------
+local main = make("Frame", {
+	Name = "Main",
+	Size = UDim2.fromOffset(320, 380),
+	Position = UDim2.new(0.5, -160, 0.5, -190),
+	BackgroundColor3 = THEME.Bg,
+	BorderSizePixel = 0,
+	Active = true,
+}, gui)
+round(main, 10)
+make("UIStroke", { Color = THEME.Accent, Thickness = 1.5, Transparency = 0.4 }, main)
+
+local titleBar = make("Frame", {
+	Size = UDim2.new(1, 0, 0, 36),
+	BackgroundColor3 = THEME.Panel,
+	BorderSizePixel = 0,
+}, main)
+round(titleBar, 10)
+
+make("TextLabel", {
+	Size = UDim2.new(1, -50, 1, 0),
+	Position = UDim2.fromOffset(12, 0),
+	BackgroundTransparency = 1,
+	Text = "Aim Assist  •  Dev Build",
+	Font = Enum.Font.GothamBold,
+	TextSize = 14,
+	TextColor3 = THEME.Text,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, titleBar)
+
+local minimizeBtn = make("TextButton", {
+	AnchorPoint = Vector2.new(1, 0.5),
+	Position = UDim2.new(1, -8, 0.5, 0),
+	Size = UDim2.fromOffset(26, 22),
+	BackgroundColor3 = THEME.Bg,
+	Text = "–",
+	Font = Enum.Font.GothamBold,
+	TextSize = 16,
+	TextColor3 = THEME.Text,
+	AutoButtonColor = true,
+}, titleBar)
+round(minimizeBtn, 6)
+
+-- Dragging (by the title bar)
+do
+	local dragging, dragStart, startPos
+
+	titleBar.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = main.Position
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch) then
+			local delta = input.Position - dragStart
+			main.Position = UDim2.new(
+				startPos.X.Scale, startPos.X.Offset + delta.X,
+				startPos.Y.Scale, startPos.Y.Offset + delta.Y
+			)
+		end
+	end)
+
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+end
+
+-- Scrollable content area
+local scroll = make("ScrollingFrame", {
+	Position = UDim2.fromOffset(0, 44),
+	Size = UDim2.new(1, 0, 1, -52),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	ScrollBarThickness = 4,
+	ScrollBarImageColor3 = THEME.Accent,
+	CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	ScrollingDirection = Enum.ScrollingDirection.Y,
+}, main)
+make("UIListLayout", {
+	Padding = UDim.new(0, 8),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+	HorizontalAlignment = Enum.HorizontalAlignment.Center,
+}, scroll)
+make("UIPadding", {
+	PaddingTop = UDim.new(0, 4),
+	PaddingBottom = UDim.new(0, 8),
+	PaddingLeft = UDim.new(0, 10),
+	PaddingRight = UDim.new(0, 14),
+}, scroll)
+
+local minimized = false
+minimizeBtn.Activated:Connect(function()
+	minimized = not minimized
+	scroll.Visible = not minimized
+	main.Size = minimized and UDim2.fromOffset(320, 36) or UDim2.fromOffset(320, 380)
+	minimizeBtn.Text = minimized and "+" or "–"
+end)
+
+----------------------------------------------------------------------
+-- MENU WIDGETS
+----------------------------------------------------------------------
+local order = 0
+local function nextOrder()
+	order += 1
+	return order
+end
+
+local function section(text)
+	make("TextLabel", {
+		Size = UDim2.new(1, 0, 0, 20),
+		BackgroundTransparency = 1,
+		Text = string.upper(text),
+		Font = Enum.Font.GothamBold,
+		TextSize = 11,
+		TextColor3 = THEME.Muted,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		LayoutOrder = nextOrder(),
+	}, scroll)
+end
+
+local function toggle(label, key)
+	local row = make("TextButton", {
+		Size = UDim2.new(1, 0, 0, 36),
+		BackgroundColor3 = THEME.Panel,
+		AutoButtonColor = false,
+		Text = "",
+		LayoutOrder = nextOrder(),
+	}, scroll)
+	round(row, 8)
+
+	make("TextLabel", {
+		Size = UDim2.new(1, -64, 1, 0),
+		Position = UDim2.fromOffset(12, 0),
+		BackgroundTransparency = 1,
+		Text = label,
+		Font = Enum.Font.Gotham,
+		TextSize = 13,
+		TextColor3 = THEME.Text,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, row)
+
+	local track = make("Frame", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -10, 0.5, 0),
+		Size = UDim2.fromOffset(40, 20),
+		BackgroundColor3 = THEME.Off,
+		BorderSizePixel = 0,
+	}, row)
+	round(track, 10)
+
+	local knob = make("Frame", {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 2, 0.5, 0),
+		Size = UDim2.fromOffset(16, 16),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0,
+	}, track)
+	round(knob, 8)
+
+	local function refresh()
+		local on = Config[key]
+		local info = TweenInfo.new(0.15)
+		TweenService:Create(track, info, {
+			BackgroundColor3 = on and THEME.Accent or THEME.Off,
+		}):Play()
+		TweenService:Create(knob, info, {
+			Position = on and UDim2.new(1, -18, 0.5, 0) or UDim2.new(0, 2, 0.5, 0),
+		}):Play()
+	end
+
+	row.Activated:Connect(function()
+		Config[key] = not Config[key]
+		refresh()
+	end)
+	refresh()
+end
+
+local function slider(label, key, min, max, step, fmt)
+	local row = make("Frame", {
+		Size = UDim2.new(1, 0, 0, 52),
+		BackgroundColor3 = THEME.Panel,
+		BorderSizePixel = 0,
+		LayoutOrder = nextOrder(),
+	}, scroll)
+	round(row, 8)
+
+	local title = make("TextLabel", {
+		Size = UDim2.new(1, -24, 0, 20),
+		Position = UDim2.fromOffset(12, 6),
+		BackgroundTransparency = 1,
+		Text = "",
+		Font = Enum.Font.Gotham,
+		TextSize = 13,
+		TextColor3 = THEME.Text,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, row)
+
+	local bar = make("TextButton", {
+		Position = UDim2.new(0, 12, 0, 34),
+		Size = UDim2.new(1, -24, 0, 6),
+		BackgroundColor3 = THEME.Off,
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		Text = "",
+	}, row)
+	round(bar, 3)
+
+	local fill = make("Frame", {
+		Size = UDim2.fromScale(0, 1),
+		BackgroundColor3 = THEME.Accent,
+		BorderSizePixel = 0,
+	}, bar)
+	round(fill, 3)
+
+	local function render()
+		local alpha = (Config[key] - min) / (max - min)
+		fill.Size = UDim2.fromScale(math.clamp(alpha, 0, 1), 1)
+		title.Text = label .. ": " .. string.format(fmt, Config[key])
+	end
+
+	local dragging = false
+	local function setFromX(x)
+		local alpha = math.clamp((x - bar.AbsolutePosition.X) / bar.AbsoluteSize.X, 0, 1)
+		local value = min + alpha * (max - min)
+		value = math.floor(value / step + 0.5) * step
+		Config[key] = math.clamp(value, min, max)
+		render()
+	end
+
+	bar.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			setFromX(input.Position.X)
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch) then
+			setFromX(input.Position.X)
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+
+	render()
+end
+
+local function cycle(label, key, options)
+	local row = make("TextButton", {
+		Size = UDim2.new(1, 0, 0, 36),
+		BackgroundColor3 = THEME.Panel,
+		AutoButtonColor = false,
+		Text = "",
+		LayoutOrder = nextOrder(),
+	}, scroll)
+	round(row, 8)
+
+	make("TextLabel", {
+		Size = UDim2.new(0.5, 0, 1, 0),
+		Position = UDim2.fromOffset(12, 0),
+		BackgroundTransparency = 1,
+		Text = label,
+		Font = Enum.Font.Gotham,
+		TextSize = 13,
+		TextColor3 = THEME.Text,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, row)
+
+	local valueLabel = make("TextLabel", {
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -12, 0, 0),
+		Size = UDim2.new(0.5, -12, 1, 0),
+		BackgroundTransparency = 1,
+		Text = "",
+		Font = Enum.Font.GothamBold,
+		TextSize = 13,
+		TextColor3 = THEME.Accent,
+		TextXAlignment = Enum.TextXAlignment.Right,
+	}, row)
+
+	local index = table.find(options, Config[key]) or 1
+	local function render()
+		valueLabel.Text = options[index]
+	end
+
+	row.Activated:Connect(function()
+		index = index % #options + 1
+		Config[key] = options[index]
+		render()
+	end)
+	render()
+end
+
+----------------------------------------------------------------------
+-- BUILD THE MENU
+----------------------------------------------------------------------
+section("Aim Assist")
+toggle("Enabled", "Enabled")
+toggle("Show FOV circle", "ShowFOV")
+cycle("Target part", "TargetPart", { "Head", "UpperTorso", "HumanoidRootPart" })
+
+section("Tuning")
+slider("FOV radius", "FOVRadius", 30, 400, 5, "%d px")
+slider("Smoothness", "Smoothness", 0.05, 1, 0.05, "%.2f")
+slider("Max distance", "MaxDistance", 50, 1000, 10, "%d studs")
+
+section("Checks")
+toggle("Team check", "TeamCheck")
+toggle("Wall check", "WallCheck")
+
+make("TextLabel", {
+	Size = UDim2.new(1, 0, 0, 40),
+	BackgroundTransparency = 1,
+	Text = "Hold Right Mouse to aim\nRightShift = hide / show menu",
+	Font = Enum.Font.Gotham,
+	TextSize = 11,
+	TextColor3 = THEME.Muted,
+	LayoutOrder = nextOrder(),
+}, scroll)
+
+----------------------------------------------------------------------
+-- TARGETING
+----------------------------------------------------------------------
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local function getAimOrigin()
+	if UserInputService.MouseEnabled then
+		return UserInputService:GetMouseLocation()
+	end
+	return Camera.ViewportSize / 2
+end
+
+local function isVisible(part, character)
+	local origin = Camera.CFrame.Position
+	local filter = { character }
+	if LocalPlayer.Character then
+		table.insert(filter, LocalPlayer.Character)
+	end
+	rayParams.FilterDescendantsInstances = filter
+	return workspace:Raycast(origin, part.Position - origin, rayParams) == nil
+end
+
+local function getTarget()
+	local aimOrigin = getAimOrigin()
+	local camPos = Camera.CFrame.Position
+	local bestPart
+	local bestDist = Config.FOVRadius
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player == LocalPlayer then continue end
+
+		local character = player.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if not humanoid or humanoid.Health <= 0 then continue end
+
+		if Config.TeamCheck and player.Team ~= nil and player.Team == LocalPlayer.Team then
+			continue
+		end
+
+		local part = character:FindFirstChild(Config.TargetPart)
+			or character:FindFirstChild("HumanoidRootPart")
+		if not part then continue end
+
+		if (part.Position - camPos).Magnitude > Config.MaxDistance then continue end
+
+		local screenPos, onScreen = Camera:WorldToViewportPoint(part.Position)
+		if not onScreen then continue end
+
+		local dist = (Vector2.new(screenPos.X, screenPos.Y) - aimOrigin).Magnitude
+		if dist < bestDist and (not Config.WallCheck or isVisible(part, character)) then
+			bestPart, bestDist = part, dist
+		end
+	end
+
+	return bestPart
+end
+
+----------------------------------------------------------------------
+-- INPUT + MAIN LOOP
+----------------------------------------------------------------------
+local aiming = false
+
+UserInputService.InputBegan:Connect(function(input, processed)
+	if processed then return end
+	if input.UserInputType == Config.AimKey then
+		aiming = true
+	elseif input.KeyCode == Config.MenuKey then
+		main.Visible = not main.Visible
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Config.AimKey then
+		aiming = false
+	end
+end)
+
+RunService:BindToRenderStep("AimAssist", Enum.RenderPriority.Camera.Value + 1, function(dt)
+	Camera = workspace.CurrentCamera
+
+	-- FOV circle follows the cursor
+	local aimOrigin = getAimOrigin()
+	fovCircle.Visible = Config.Enabled and Config.ShowFOV
+	fovCircle.Position = UDim2.fromOffset(aimOrigin.X, aimOrigin.Y)
+	fovCircle.Size = UDim2.fromOffset(Config.FOVRadius * 2, Config.FOVRadius * 2)
+
+	if not (Config.Enabled and aiming) then return end
+
+	local target = getTarget()
+	if target then
+		local goal = CFrame.lookAt(Camera.CFrame.Position, target.Position)
+		-- frame-rate independent smoothing
+		local alpha = 1 - (1 - Config.Smoothness) ^ (dt * 60)
+		Camera.CFrame = Camera.CFrame:Lerp(goal, alpha)
+	end
+end)
